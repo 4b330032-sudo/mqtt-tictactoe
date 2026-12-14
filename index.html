@@ -639,21 +639,10 @@
   </footer>
 
   <script>
-    /**
-     * ============================================================================
-     * 圈圈叉叉 MQTT 完整版：擲硬幣猜正反面先選 O/X + 雙方準備 + 1線1分 + 3戰兩勝
-     * ----------------------------------------------------------------------------
-     * Topics:
-     * - stust/ai20/tictactoe/full/{room}/state    (QoS 1, Retained = true)
-     * - stust/ai20/tictactoe/full/{room}/presence (QoS 0, Retained = false)
-     * - stust/ai20/tictactoe/full/{room}/command  (QoS 1, Retained = false)
-     * ============================================================================
-     */
-
     const DEFAULT_BROKER_URL = 'wss://broker.emqx.io:8084/mqtt';
     const TOPIC_ROOT = 'stust/ai20/tictactoe/full';
     const HEARTBEAT_MS = 3000;
-    const TIMEOUT_MS = 9500;
+    const TIMEOUT_MS = 18000; // 放寬逾時避免背景分頁節流誤踢參賽者
 
     const WIN_LINES = [
       [0, 1, 2], [3, 4, 5], [6, 7, 8],
@@ -673,46 +662,41 @@
     let selectedRole = 'player'; // 'player' | 'spectator'
     let myNickname = '';
 
-    // 房間在線節點清單：{ [clientId]: { clientId, nickname, joinedAt, role, inStage, lastSeen } }
     let roomNodes = {};
     let isArbiter = false;
-
-    // 權威遊戲狀態
     let gameState = createInitialState();
 
     let lastFlipAnimId = null;
     let heartbeatTimer = null;
     let watchdogTimer = null;
+    let flipFinishTimer = null;
 
     function createInitialState() {
       return {
-        // phase: 'WAITING_PLAYERS' | 'COIN_TOSS' | 'PICK_SYMBOL' | 'WAITING_READY' | 'PLAYING' | 'ROUND_OVER' | 'SERIES_OVER'
+        seq: 0,
         phase: 'WAITING_PLAYERS',
         roundNumber: 1,
-        // contestants 最多 2 位: [{ clientId, nickname, symbol: 'O'|'X'|null, ready: boolean }]
         contestants: [],
-        // spectators 不限人數: [{ clientId, nickname }]
         spectators: [],
         coinToss: {
           flipId: null,
           guesserId: null,
-          guess: null,      // 'HEADS' | 'TAILS' | null
-          result: null,     // 'HEADS' | 'TAILS' | null
+          guess: null,
+          result: null,
           isFlipping: false,
-          winnerId: null    // 猜對獲得先選權的參賽者 clientId
+          winnerId: null
         },
         board: Array(9).fill(null),
         turn: 'O',
-        lastRoundOutcome: null, // null | 'WIN_O' | 'WIN_X' | 'DRAW'
+        lastRoundOutcome: null,
         winLine: [],
         scores: { O: 0, X: 0 },
-        seriesWinner: null, // null | 'O' | 'X'
+        seriesWinner: null,
         arbiterId: null,
         updatedAt: Date.now()
       };
     }
 
-    // --- DOM 參照 ---
     const dom = {
       mqttDot: document.getElementById('mqttDot'),
       mqttLabel: document.getElementById('mqttLabel'),
@@ -816,9 +800,6 @@
       toastArea: document.getElementById('toastArea')
     };
 
-    // ============================================================================
-    // 1. 初始化與棋盤建構
-    // ============================================================================
     function init() {
       buildBoardCells();
       bindEvents();
@@ -853,9 +834,6 @@
       }
     }
 
-    // ============================================================================
-    // 2. MQTT Broker 連線與主題訂閱
-    // ============================================================================
     function connectBroker(url) {
       if (mqttClient) {
         try { mqttClient.end(true); } catch (e) {}
@@ -918,6 +896,11 @@
         ]);
       }
 
+      if (flipFinishTimer) {
+        clearTimeout(flipFinishTimer);
+        flipFinishTimer = null;
+      }
+
       currentRoom = roomCode;
       roomNodes = {};
       gameState = createInitialState();
@@ -956,9 +939,6 @@
       };
     }
 
-    // ============================================================================
-    // 3. MQTT 訊息分派與仲裁者狀態機
-    // ============================================================================
     function onIncomingMqtt(topic, rawPayload) {
       let data;
       try {
@@ -1012,7 +992,7 @@
 
       electArbiter();
       if (isArbiter) {
-        arbiterSyncRoster();
+        arbiterSyncRoster(type === 'enter_stage' ? `${nickname} 進入房間` : '');
       }
       refreshLobbyBadges();
     }
@@ -1023,7 +1003,18 @@
 
       if (!isArbiter) return;
 
-      // 1. 擲硬幣猜正反面
+      // 若發送指令者是參賽者且尚未在 contestants 內且未滿 2 人，先確保補入
+      const senderNode = roomNodes[senderId];
+      if (
+        senderNode &&
+        senderNode.inStage &&
+        senderNode.role === 'player' &&
+        !gameState.contestants.some(c => c.clientId === senderId) &&
+        gameState.contestants.length < 2
+      ) {
+        arbiterSyncRoster('補登參賽者');
+      }
+
       if (cmdType === 'GUESS_COIN') {
         if (gameState.phase !== 'COIN_TOSS') return;
         if (gameState.coinToss.isFlipping || gameState.coinToss.result) return;
@@ -1043,7 +1034,8 @@
         addLog('ARBITER', `猜幣 [${guess}]，擲出 [${result}] → 勝出先選權: ${winnerId.slice(-4)}`);
         publishAuthoritativeState('硬幣翻轉動畫開始');
 
-        setTimeout(() => {
+        if (flipFinishTimer) clearTimeout(flipFinishTimer);
+        flipFinishTimer = setTimeout(() => {
           if (isArbiter && gameState.phase === 'COIN_TOSS' && gameState.coinToss.isFlipping) {
             gameState.coinToss.isFlipping = false;
             gameState.phase = 'PICK_SYMBOL';
@@ -1053,7 +1045,6 @@
         return;
       }
 
-      // 2. 猜對者優先選擇 O 或 X
       if (cmdType === 'PICK_SYMBOL') {
         if (gameState.phase !== 'PICK_SYMBOL') return;
         if (gameState.coinToss.winnerId !== senderId) return;
@@ -1080,7 +1071,6 @@
         return;
       }
 
-      // 3. 參賽者切換「準備」狀態
       if (cmdType === 'TOGGLE_READY') {
         const me = gameState.contestants.find(c => c.clientId === senderId);
         if (!me || !me.symbol) return;
@@ -1105,7 +1095,6 @@
         return;
       }
 
-      // 4. 結算橫幅「前往準備下一局 / 新系列賽」
       if (cmdType === 'ENTER_NEXT_ROUND') {
         const me = gameState.contestants.find(c => c.clientId === senderId);
         if (!me) return;
@@ -1119,7 +1108,6 @@
         return;
       }
 
-      // 5. 九宮格落子（連線一條得 1 分即結束單局，先拿 2 分贏得 3 戰兩勝）
       if (cmdType === 'MOVE') {
         if (gameState.phase !== 'PLAYING') return;
         const me = gameState.contestants.find(c => c.clientId === senderId);
@@ -1161,15 +1149,23 @@
     function handleStateUpdate(incoming) {
       if (!incoming || !incoming.phase) return;
 
-      const isInitialRetained = (gameState.updatedAt <= myJoinedAt && incoming.updatedAt < myJoinedAt);
-      if (isArbiter && incoming.arbiterId === myClientId && !isInitialRetained) {
-        renderGameUI();
+      const incomingSeq = Number(incoming.seq || 0);
+      const currentSeq = Number(gameState.seq || 0);
+
+      // 若本機已是仲裁者，忽略比目前更舊的 seq
+      if (isArbiter && incoming.arbiterId !== myClientId && incomingSeq < currentSeq) {
+        return;
+      }
+
+      // 若非仲裁者，忽略明顯落後的 seq（除非房號重置後 incomingSeq 較新）
+      if (!isArbiter && currentSeq > 0 && incomingSeq < currentSeq && incoming.arbiterId !== gameState.arbiterId) {
         return;
       }
 
       gameState = {
         ...createInitialState(),
         ...incoming,
+        seq: incomingSeq,
         coinToss: {
           ...createInitialState().coinToss,
           ...(incoming.coinToss || {})
@@ -1180,17 +1176,25 @@
         }
       };
 
-      if (isArbiter && isInitialRetained) {
-        addLog('ARBITER', '已從 Broker Retained 訊息繼承房間狀態');
-        arbiterSyncRoster('繼承 Retained 狀態');
+      // 若硬幣已結束翻轉但 phase 仍在 COIN_TOSS，讓接手的仲裁者推進到 PICK_SYMBOL
+      if (isArbiter && gameState.phase === 'COIN_TOSS' && !gameState.coinToss.isFlipping && gameState.coinToss.result) {
+        gameState.phase = 'PICK_SYMBOL';
+        publishAuthoritativeState('接手推進至選棋子階段');
       }
 
+      // 若本機是參賽者且尚未在 contestants 名單中：
       if (isInStage && selectedRole === 'player') {
         const amIn = gameState.contestants.some(c => c.clientId === myClientId);
-        if (!amIn && gameState.contestants.length >= 2) {
-          showToast('參賽者已滿 2 人！請改選「觀戰者（無上限）」', 'error');
-          exitToLobby();
-          return;
+        if (!amIn) {
+          if (isArbiter && gameState.contestants.length < 2) {
+            arbiterSyncRoster('補登本機參賽者');
+          } else if (!isArbiter && gameState.contestants.length < 2) {
+            publishPresence('enter_stage');
+          } else if (gameState.contestants.length >= 2) {
+            showToast('參賽者名額已滿 2 人，請改選「觀戰者（無上限）」', 'error');
+            exitToLobby();
+            return;
+          }
         }
       }
 
@@ -1200,9 +1204,6 @@
       }
     }
 
-    // ============================================================================
-    // 4. 仲裁者席次、硬幣、準備與 3 戰兩勝流程控制
-    // ============================================================================
     function electArbiter() {
       const now = Date.now();
       const alive = Object.values(roomNodes).filter(n => (now - n.lastSeen) <= TIMEOUT_MS);
@@ -1352,6 +1353,7 @@
 
     function publishAuthoritativeState(reason) {
       if (!mqttClient || !isConnected || !currentRoom) return;
+      gameState.seq = Number(gameState.seq || 0) + 1;
       gameState.arbiterId = myClientId;
       gameState.updatedAt = Date.now();
       mqttClient.publish(
@@ -1359,7 +1361,7 @@
         JSON.stringify(gameState),
         { qos: 1, retain: true }
       );
-      addLog('PUB', `發布狀態 (${reason})｜階段:${gameState.phase} 比數:${gameState.scores.O}-${gameState.scores.X}`);
+      addLog('PUB', `#${gameState.seq} 發布狀態 (${reason})｜階段:${gameState.phase} 比數:${gameState.scores.O}-${gameState.scores.X}`);
 
       if (isInStage) renderGameUI();
       refreshLobbyBadges();
@@ -1413,16 +1415,17 @@
           }
         });
         electArbiter();
-        if (changed) {
-          if (isArbiter) arbiterSyncRoster('清理逾時節點');
-          refreshLobbyBadges();
+        if (isInStage && selectedRole === 'player' && !gameState.contestants.some(c => c.clientId === myClientId)) {
+          publishPresence('enter_stage');
+          if (isArbiter) changed = true;
         }
-      }, 2500);
+        if (changed && isArbiter) {
+          arbiterSyncRoster('清理逾時節點');
+        }
+        refreshLobbyBadges();
+      }, 3000);
     }
 
-    // ============================================================================
-    // 5. 事件綁定
-    // ============================================================================
     function bindEvents() {
       dom.randomRoomBtn.addEventListener('click', () => {
         const code = Math.floor(1000 + Math.random() * 9000).toString();
@@ -1499,6 +1502,7 @@
         }
 
         isInStage = true;
+        registerSelfNode();
         dom.lobbyView.classList.add('hidden');
         dom.gameStageView.classList.remove('hidden');
         dom.stageRoomLabel.textContent = code;
@@ -1515,7 +1519,6 @@
         showToast('已離開房間', 'info');
       });
 
-      // 猜硬幣正反面
       dom.guessHeadsBtn.addEventListener('click', () => {
         sendCommand('GUESS_COIN', { guess: 'HEADS' });
         dom.coinGuesserControls.classList.add('hidden');
@@ -1525,17 +1528,14 @@
         dom.coinGuesserControls.classList.add('hidden');
       });
 
-      // 猜對者優先選 O 或 X
       dom.pickOBtn.addEventListener('click', () => sendCommand('PICK_SYMBOL', { symbol: 'O' }));
       dom.pickXBtn.addEventListener('click', () => sendCommand('PICK_SYMBOL', { symbol: 'X' }));
 
-      // 準備按鈕
       dom.toggleReadyBtn.addEventListener('click', () => {
         if (selectedRole !== 'player') return;
         sendCommand('TOGGLE_READY');
       });
 
-      // 下一局／新系列賽準備
       dom.nextRoundReadyBtn.addEventListener('click', () => {
         if (selectedRole !== 'player') {
           showToast('觀戰者無法操作準備，請等待參賽者點擊', 'warning');
@@ -1544,7 +1544,6 @@
         sendCommand('ENTER_NEXT_ROUND');
       });
 
-      // 日誌面板
       dom.toggleInspectorBtn.addEventListener('click', () => {
         const hidden = dom.inspectorBody.classList.toggle('hidden');
         dom.inspectorArrow.textContent = hidden ? '▶ 展開' : '▼ 收合';
@@ -1553,7 +1552,6 @@
         dom.inspectorLogBox.innerHTML = '';
       });
 
-      // 說明視窗
       dom.openGuideBtn.addEventListener('click', () => dom.guideModal.classList.remove('hidden'));
       dom.closeGuideBtn.addEventListener('click', () => dom.guideModal.classList.add('hidden'));
       dom.confirmGuideBtn.addEventListener('click', () => dom.guideModal.classList.add('hidden'));
@@ -1573,13 +1571,13 @@
     }
 
     function onCellClick(index) {
-      if (selectedRole !== 'player') {
-        showToast('您是觀戰者，只能觀看無法落子', 'warning');
+      const me = gameState.contestants.find(c => c.clientId === myClientId);
+      if (!me) {
+        showToast('您目前是觀戰者，只能觀看無法落子', 'warning');
         return;
       }
       if (gameState.phase !== 'PLAYING') return;
-      const me = gameState.contestants.find(c => c.clientId === myClientId);
-      if (!me || !me.symbol || gameState.turn !== me.symbol) {
+      if (!me.symbol || gameState.turn !== me.symbol) {
         showToast(`目前輪到 ${gameState.turn} 落子`, 'warning');
         return;
       }
@@ -1588,9 +1586,6 @@
       sendCommand('MOVE', { index });
     }
 
-    // ============================================================================
-    // 6. 畫面渲染
-    // ============================================================================
     function setMqttBadge(mode) {
       if (mode === 'connected') {
         dom.mqttDot.className = 'w-2.5 h-2.5 rounded-full bg-emerald-400';
@@ -1665,6 +1660,9 @@
       if (me) {
         dom.myIdentityIcon.textContent = '⚔️';
         dom.myIdentityText.textContent = `參賽者：${me.nickname}（${me.symbol ? me.symbol + ' 棋' : '待選棋子'}）`;
+      } else if (selectedRole === 'player' && gameState.contestants.length < 2) {
+        dom.myIdentityIcon.textContent = '⚔️';
+        dom.myIdentityText.textContent = `參賽者：${myNickname}（同步席次中...）`;
       } else {
         dom.myIdentityIcon.textContent = '👁️';
         dom.myIdentityText.textContent = `觀戰者：${myNickname}（即時同步・不限人數）`;
@@ -1919,9 +1917,6 @@
       dom.bottomStatusBar.className = `w-full py-3.5 px-5 rounded-2xl border font-black text-center text-sm sm:text-base shadow-lg transition-all ${classes}`;
     }
 
-    // ============================================================================
-    // 7. 輔助工具
-    // ============================================================================
     function findWinLine(board, sym) {
       for (const line of WIN_LINES) {
         const [a, b, c] = line;
